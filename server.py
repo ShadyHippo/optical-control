@@ -61,6 +61,7 @@ PRESETS = {
 
 SG_IO = 0x2285
 SG_DXFER_NONE = -1
+SG_DXFER_TO_DEV = -2
 SG_DXFER_FROM_DEV = -3
 
 CDROM_DRIVE_STATUS = 0x5326          # ioctl, read-only
@@ -107,7 +108,8 @@ class SgIoHdr(ctypes.Structure):
     ]
 
 
-def sg_io(dev, cdb, dxfer_len=0, direction=SG_DXFER_NONE, timeout_ms=30000):
+def sg_io(dev, cdb, dxfer_len=0, direction=SG_DXFER_NONE, timeout_ms=30000,
+          data=None):
     """Issue one CDB. Returns (status, sense_bytes, data_bytes)."""
     try:
         fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
@@ -116,6 +118,8 @@ def sg_io(dev, cdb, dxfer_len=0, direction=SG_DXFER_NONE, timeout_ms=30000):
     try:
         cmd = (ctypes.c_ubyte * len(cdb)).from_buffer_copy(bytes(cdb))
         buf = ctypes.create_string_buffer(dxfer_len) if dxfer_len else None
+        if buf is not None and data:
+            buf.raw = bytes(data)
         sense = ctypes.create_string_buffer(96)
         hdr = SgIoHdr()
         hdr.interface_id = ord("S")
@@ -227,6 +231,41 @@ def disc_info(dev):
 _SPEED_VARIANT = {}      # device -> (name, kbps) that the drive accepted
 
 
+def build_set_streaming(kbps):
+    """SET STREAMING with a Type-0 performance descriptor.
+
+    DVD and BD drives take their read speed from this; many ignore SET CD SPEED
+    entirely for DVD media. Layout per MMC-6 and libfreemkv:
+    end LBA = whole disc, read size (KB) per read time (ms).
+    """
+    cdb = bytes([0x2B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0])
+    d = bytearray(28)
+    d[8:12] = b"\xff\xff\xff\xff"          # end LBA: the whole disc
+    d[12:16] = kbps.to_bytes(4, "big")        # read size, KB
+    d[16:20] = (1000).to_bytes(4, "big")      # per 1000 ms
+    d[20:24] = kbps.to_bytes(4, "big")
+    d[24:28] = (1000).to_bytes(4, "big")
+    return cdb, bytes(d)
+
+
+def set_streaming(dev, kbps):
+    cdb, desc = build_set_streaming(kbps)
+    sg_io(dev, cdb, len(desc), SG_DXFER_TO_DEV, data=desc)
+    return {"kbps": kbps, "variant": "set_streaming"}
+
+
+def get_performance(dev):
+    """GET PERFORMANCE, Type 0 - the speed the drive actually reports."""
+    _, _, d = sg_io(dev, bytes([0xAC, 0x10, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
+                    24, SG_DXFER_FROM_DEV)
+    if len(d) >= 24:
+        kbs = int.from_bytes(d[20:24], "big")
+        if kbs:
+            return {"kbps": kbs, "mbps": round(kbs / 1000.0, 2),
+                    "source": "GET PERFORMANCE"}
+    return {"kbps": None, "source": "GET PERFORMANCE unsupported"}
+
+
 def _speed_cdb(read, write):
     return bytes([0xBB, 0x00, (read >> 8) & 0xFF, read & 0xFF,
                   (write >> 8) & 0xFF, write & 0xFF, 0, 0, 0, 0, 0, 0])
@@ -250,6 +289,11 @@ def _speed_cases(kbps):
 def speed_matrix(dev, kbps):
     kbps = max(1, min(0xFFFF, int(kbps)))
     out = []
+    try:
+        set_streaming(dev, kbps)
+        out.append({"variant": "set_streaming", "ok": True})
+    except ScsiError as e:
+        out.append({"variant": "set_streaming", "ok": False, "error": str(e)})
     for name, read, write in _speed_cases(kbps):
         try:
             sg_io(dev, _speed_cdb(read, write), 0, SG_DXFER_NONE)
@@ -263,6 +307,11 @@ def speed_matrix(dev, kbps):
 
 def set_speed(dev, kbps):
     kbps = max(1, min(0xFFFF, int(kbps)))
+    streaming = None
+    try:
+        streaming = set_streaming(dev, kbps)
+    except ScsiError as e:
+        streaming = {"variant": "set_streaming", "error": str(e)}
     cases = _speed_cases(kbps)
     prev = _SPEED_VARIANT.get(dev, (None,))[0]
     if prev:
@@ -275,9 +324,14 @@ def set_speed(dev, kbps):
             errors.append(f"{name}: {e}")
             continue
         _SPEED_VARIANT[dev] = (name, kbps)
-        return {"kbps": kbps, "variant": name, "read": read, "write": write}
-    raise ScsiError("every SET CD SPEED variant rejected -- " +
-                    " | ".join(errors))
+        return {"kbps": kbps, "variant": name, "read": read, "write": write,
+                "set_streaming": streaming}
+    if streaming and "error" not in streaming:
+        return {"kbps": kbps, "variant": "set_streaming only",
+                "set_streaming": streaming,
+                "set_cd_speed_errors": errors}
+    raise ScsiError("SET STREAMING and every SET CD SPEED variant rejected -- "
+                    f"streaming={streaming} | " + " | ".join(errors))
 
 
 def device_busy(dev):
