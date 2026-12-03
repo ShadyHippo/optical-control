@@ -231,14 +231,21 @@ def disc_info(dev):
 _SPEED_VARIANT = {}      # device -> (name, kbps) that the drive accepted
 
 
-def build_set_streaming(kbps):
+def build_set_streaming(kbps, layout="b10"):
     """SET STREAMING with a Type-0 performance descriptor.
 
     DVD and BD drives take their read speed from this; many ignore SET CD SPEED
     entirely for DVD media. Layout per MMC-6 and libfreemkv:
     end LBA = whole disc, read size (KB) per read time (ms).
     """
-    cdb = bytes([0x2B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0])
+    if layout == "b10":          # libfreemkv / MMC-6 as implemented there
+        cdb = bytes([0x2B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0])
+    elif layout == "b89":        # allocation length in bytes 8-9
+        cdb = bytes([0x2B, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0, 0])
+    elif layout == "b23":        # data length in bytes 2-3
+        cdb = bytes([0x2B, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0])
+    else:
+        raise ValueError(layout)
     d = bytearray(28)
     d[8:12] = b"\xff\xff\xff\xff"          # end LBA: the whole disc
     d[12:16] = kbps.to_bytes(4, "big")        # read size, KB
@@ -248,10 +255,10 @@ def build_set_streaming(kbps):
     return cdb, bytes(d)
 
 
-def set_streaming(dev, kbps):
-    cdb, desc = build_set_streaming(kbps)
+def set_streaming(dev, kbps, layout="b10"):
+    cdb, desc = build_set_streaming(kbps, layout)
     sg_io(dev, cdb, len(desc), SG_DXFER_TO_DEV, data=desc)
-    return {"kbps": kbps, "variant": "set_streaming"}
+    return {"kbps": kbps, "variant": f"set_streaming/{layout}"}
 
 
 def get_performance(dev):
@@ -289,11 +296,13 @@ def _speed_cases(kbps):
 def speed_matrix(dev, kbps):
     kbps = max(1, min(0xFFFF, int(kbps)))
     out = []
-    try:
-        set_streaming(dev, kbps)
-        out.append({"variant": "set_streaming", "ok": True})
-    except ScsiError as e:
-        out.append({"variant": "set_streaming", "ok": False, "error": str(e)})
+    for layout in ("b10", "b89", "b23"):
+        try:
+            set_streaming(dev, kbps, layout)
+            out.append({"variant": f"set_streaming/{layout}", "ok": True})
+        except ScsiError as e:
+            out.append({"variant": f"set_streaming/{layout}", "ok": False,
+                        "error": str(e)})
     for name, read, write in _speed_cases(kbps):
         try:
             sg_io(dev, _speed_cdb(read, write), 0, SG_DXFER_NONE)
