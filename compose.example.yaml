@@ -13,38 +13,34 @@ services:
     container_name: optical-control
     restart: unless-stopped
 
-    # Privilege 1: the four optical block devices, read-write.
-    # These are also what the SCSI commands (tray, speed, all reads) go to.
-    devices:
-      - "/dev/sr0:/dev/sr0:rwm"
-      - "/dev/sr1:/dev/sr1:rwm"
-      - "/dev/sr2:/dev/sr2:rwm"
-      - "/dev/sr3:/dev/sr3:rwm"
-
-    # Privilege 2: raw SCSI to those devices. Without it the kernel's SG_IO
-    # whitelist can refuse START STOP UNIT / SET CD SPEED. Scoped by the
-    # device list above - it reaches nothing the container does not have.
-    cap_add:
-      - SYS_RAWIO
-
-    # Privilege 3: USB reset. The devnum changes on every re-enumeration, so
-    # the whole usbfs tree is mounted and the service resolves the node from
-    # /dev/srN at call time. The service refuses any bus/dev that does not
-    # belong to one of the four configured drives - but note the *mount* is
-    # every USB device, including the Unraid boot flash. If you would rather
-    # not, drop this mount and the cgroup rule, and instead bind only the four
-    # /sys/bus/usb/devices/<port>/authorized files rw; the service falls back
-    # to writing 0/1 there (no usbfs needed).
+    # --- what it may touch -------------------------------------------------
+    #
+    # /dev is mounted so that a drive added later is visible without editing
+    # this file. That is NOT the security boundary: the device cgroup below is.
+    # The container can *see* every node and can only *open* optical block
+    # devices (major 11) and usbfs (char 189). Array disks, the boot flash and
+    # pooled devices are all major 8 and are refused by the kernel.
+    #
+    # The service additionally refuses any path that is not /dev/srN with
+    # major 11, so a bad request fails with a clear message instead of EPERM.
     volumes:
-      - "/dev/bus/usb:/dev/bus/usb:rw"
+      - "/dev:/dev"
+
     device_cgroup_rules:
-      - "c 189:* rwm"        # usbfs character devices
+      - "b 11:* rwm"     # optical block devices only
+      - "c 189:* rwm"    # usbfs, for USBDEVFS_RESET
+
+    cap_add:
+      - SYS_RAWIO        # raw SCSI to the devices above; without it the kernel
+                         # may refuse START STOP UNIT / SET CD SPEED
 
     environment:
       # Shared secret; send it as the X-Optical-Token header.
       # Leave empty for no auth (internal network only).
       OPTICAL_TOKEN: "${OPTICAL_TOKEN:-}"
-      DRIVES: "/dev/sr0,/dev/sr1,/dev/sr2,/dev/sr3"
+      # Optional pin. Empty = auto-discover /dev/sr* on every request, which
+      # is what you want if you might add drives.
+      DRIVES: "${DRIVES:-}"
 
     security_opt:
       - no-new-privileges:true

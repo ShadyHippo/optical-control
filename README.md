@@ -46,8 +46,12 @@ POST /drive/{n}/diag            run each command once, report EPERM/status
 GET  /audit                     last 500 actions, with timestamps
 ```
 
-`{n}` is the index in `DRIVES` (default `/dev/sr0 … /dev/sr3`), not the device
-number.
+`{n}` is either a drive name (`sr0`, `/dev/sr0`) or an index into the current
+list (0, 1, …). The service re-discovers `/dev/sr*` on every request, so a drive
+added later needs no redeploy — as long as the device cgroup allows major 11.
+
+Every path is validated: it must be a block device whose major number is 11
+(optical). `/dev/sda1` is refused with a clear error, not an EPERM mystery.
 
 Presets (KB/s, the unit `SET CD SPEED` uses): `max`, `dvd2x`, `dvd4x`,
 `dvd6x`, `dvd8x`, `bd1x`, `bd2x`, `bd4x`, `bd6x`.
@@ -64,10 +68,23 @@ curl -s http://optical-control:9000/drive/0/disc
 
 ## Permissions
 
-`compose.example.yaml` gives the container **four device nodes** (`:rwm`),
-`cap_drop: ALL`, `read_only: true`, no docker socket, no host bind mounts, no
-published ports. It attaches to an existing Docker network so other containers
-can reach it by name.
+`compose.example.yaml` mounts `/dev` so new drives are visible without an edit,
+and then restricts what can be **opened** with device cgroup rules:
+
+```
+b 11:* rwm     optical block devices only
+c 189:* rwm    usbfs, for USBDEVFS_RESET
+```
+
+The mount lets the container *see* nodes; the cgroup decides what it may open.
+Array and pool disks are major 8 and are refused by the kernel, whatever the
+API is asked for. `SYS_RAWIO` is granted for raw SCSI to those devices, there
+is no docker socket, no host path mounts, and `read_only: true`.
+
+USB reset resolves the usbfs node from `/dev/srN` at call time and refuses any
+device that does not belong to an optical drive — so it can never reset the
+Unraid boot flash or the UPS, even though `c 189:*` is broad at the kernel
+level.
 
 If `POST /drive/N/diag` reports `EPERM` for `set_cd_speed_max` or
 `start_stop_unit`, the kernel's `SG_IO` command whitelist is refusing the CDB.

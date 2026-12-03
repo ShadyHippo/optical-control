@@ -30,8 +30,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # config
 # ---------------------------------------------------------------------------
 
-DRIVES = [d.strip() for d in os.environ.get(
-    "DRIVES", "/dev/sr0,/dev/sr1,/dev/sr2,/dev/sr3").split(",") if d.strip()]
+# Optional pin: "DRIVES=/dev/sr0,/dev/sr1". Empty means "whatever /dev/sr*
+# exists right now", which is what you want when /dev is bind-mounted and
+# drives are added later.
+DRIVES = [d.strip() for d in os.environ.get("DRIVES", "").split(",")
+          if d.strip()]
 TOKEN = os.environ.get("OPTICAL_TOKEN", "").strip()
 LISTEN = os.environ.get("LISTEN", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "9000"))
@@ -389,6 +392,15 @@ def usb_reset(dev):
     The devnum changes on every enumeration, so the node is resolved now.
     """
     usbdev, node, bus, num = usb_node(dev)
+    allowed = set()
+    for d in discover():
+        try:
+            allowed.add(usb_node(d)[0])
+        except Exception:
+            pass
+    if usbdev not in allowed:
+        raise RuntimeError(f"{usbdev} does not belong to an optical drive;"
+                           " refusing to reset it")
     info = {"usb_device": usbdev, "node": node, "bus": bus, "devnum": num}
     err = None
     try:
@@ -489,6 +501,10 @@ def tray_action(dev, action, wait=4.0):
     return tray_state(dev)
 
 
+def drv():
+    return DRIVES or discover()
+
+
 def lock_for(dev):
     return _LOCKS.get(dev, _DEFAULT_LOCK)
 
@@ -507,18 +523,18 @@ ROUTES = [
     (re.compile(r"^/health$"), "GET", "health"),
     (re.compile(r"^/audit$"), "GET", "audit"),
     (re.compile(r"^/drives$"), "GET", "drives"),
-    (re.compile(r"^/drive/(\d+)$"), "GET", "drive"),
-    (re.compile(r"^/drive/(\d+)/disc$"), "GET", "disc"),
-    (re.compile(r"^/drive/(\d+)/identity$"), "GET", "identity"),
-    (re.compile(r"^/drive/(\d+)/health$"), "GET", "drive_health"),
-    (re.compile(r"^/drive/(\d+)/profiles$"), "GET", "profiles"),
-    (re.compile(r"^/drive/(\d+)/speed$"), "GET", "speed_get"),
-    (re.compile(r"^/drive/(\d+)/(open|close|cycle)$"), "POST", "tray"),
-    (re.compile(r"^/drive/(\d+)/speed$"), "POST", "speed"),
-    (re.compile(r"^/drive/(\d+)/diag$"), "POST", "diag"),
-    (re.compile(r"^/drive/(\d+)/usb/reset$"), "POST", "usb_reset"),
-    (re.compile(r"^/drive/(\d+)/recover$"), "POST", "recover"),
-    (re.compile(r"^/drive/(\d+)/scsi$"), "POST", "scsi"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)$"), "GET", "drive"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/disc$"), "GET", "disc"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/identity$"), "GET", "identity"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/health$"), "GET", "drive_health"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/profiles$"), "GET", "profiles"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/speed$"), "GET", "speed_get"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/(open|close|cycle)$"), "POST", "tray"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/speed$"), "POST", "speed"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/diag$"), "POST", "diag"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/usb/reset$"), "POST", "usb_reset"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/recover$"), "POST", "recover"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/scsi$"), "POST", "scsi"),
 ]
 
 AUDIT = []
@@ -532,10 +548,46 @@ def audit(action, dev, **detail):
         del AUDIT[:-500]
 
 
-def dev_for(n):
-    if n < 0 or n >= len(DRIVES):
-        raise KeyError(n)
-    return DRIVES[n]
+OPTICAL_MAJOR = 11
+
+
+def discover():
+    """Current optical block devices, sorted. Recomputed per request so a
+    newly attached drive works without editing the container."""
+    import glob
+    return sorted(glob.glob("/dev/sr[0-9]*"),
+                  key=lambda p: int(re.sub(r"\D", "", p) or 0))
+
+
+def resolve_dev(token):
+    """Accept an index (0,1,...) or a name (sr0, /dev/sr0).
+
+    Whatever is supplied, it must resolve to an existing *block* device whose
+    major number is 11 - optical. The device cgroup enforces the same thing,
+    but checking here means a wrong request fails with a clear message rather
+    than an EPERM mystery.
+    """
+    token = str(token)
+    if token.isdigit():
+        devs = discover()
+        i = int(token)
+        if i >= len(devs):
+            raise KeyError(token)
+        dev = devs[i]
+    else:
+        dev = token if token.startswith("/") else f"/dev/{token}"
+    if not re.fullmatch(r"/dev/sr[0-9]+", dev):
+        raise ValueError(f"{dev} is not an optical device name (/dev/srN)")
+    try:
+        st = os.stat(dev)
+    except OSError:
+        raise KeyError(dev)
+    import stat as _stat
+    if not _stat.S_ISBLK(st.st_mode):
+        raise ValueError(f"{dev} is not a block device")
+    if os.major(st.st_rdev) != OPTICAL_MAJOR:
+        raise ValueError(f"{dev} is major {os.major(st.st_rdev)}, not optical")
+    return dev
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -589,18 +641,18 @@ class Handler(BaseHTTPRequestHandler):
     # --- endpoints ---------------------------------------------------------
 
     def h_health(self, m):
-        return self._send(200, {"ok": True, "drives": DRIVES,
-                                "auth": bool(TOKEN)})
+        return self._send(200, {"ok": True, "drives": drv(),
+                                "pinned": bool(DRIVES), "auth": bool(TOKEN)})
 
     def h_drives(self, m):
-        return self._send(200, [drive_summary(d) for d in DRIVES])
+        return self._send(200, [drive_summary(d) for d in drv()])
 
     def h_drive(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         return self._send(200, drive_summary(dev))
 
     def h_disc(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         with lock_for(dev):
             info = drive_summary(dev)
             info["disc"] = disc_info(dev)
@@ -611,23 +663,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, info)
 
     def h_identity(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         with lock_for(dev):
             return self._send(200, {"device": dev, "identity": inquiry(dev)})
 
     def h_drive_health(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         with lock_for(dev):
             return self._send(200, {"device": dev,
                                     "health": drive_health(dev)})
 
     def h_profiles(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         with lock_for(dev):
             return self._send(200, {"device": dev, "features": profiles(dev)})
 
     def h_speed_get(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         with lock_for(dev):
             return self._send(200, {"device": dev, "speed": current_speed(dev)})
 
@@ -636,7 +688,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, list(AUDIT))
 
     def h_tray(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         action = m.group(2)
         wait = 4.0
         speed = None
@@ -662,7 +714,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, body)
 
     def h_speed(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -689,7 +741,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "mbps": round(applied / 1000.0, 2)})
 
     def h_diag(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         out = {"device": dev, "checks": {}}
         with lock_for(dev):
             for name, fn in (
@@ -706,21 +758,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, out)
 
     def h_usb_reset(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         with lock_for(dev):
             info = usb_reset(dev)
         audit("usb_reset", dev, **info)
         return self._send(200, {"device": dev, "usb": info})
 
     def h_recover(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         with lock_for(dev):
             res = recover(dev)
         audit("recover", dev, result=res.get("result"))
         return self._send(200, res)
 
     def h_scsi(self, m):
-        dev = dev_for(int(m.group(1)))
+        dev = resolve_dev(m.group(1))
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -739,7 +791,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
-    print(f"optical-control listening on {LISTEN}:{PORT} drives={DRIVES} "
+    print(f"optical-control listening on {LISTEN}:{PORT} drives={drv()} "
           f"auth={'on' if TOKEN else 'off'}", flush=True)
     srv.serve_forever()
 
