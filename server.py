@@ -280,6 +280,21 @@ def set_speed(dev, kbps):
                     " | ".join(errors))
 
 
+def device_busy(dev):
+    """True if another process holds the device open (a rip in progress).
+
+    O_EXCL on a block device fails with EBUSY when someone else has it, which
+    is exactly when a tray must not move.
+    """
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK | os.O_EXCL)
+    except OSError as e:
+        return e.errno == errno.EBUSY
+    else:
+        os.close(fd)
+        return False
+
+
 def tray_action(dev, action, wait=4.0):
     if device_busy(dev):
         raise RuntimeError(f"{dev} is in use by another process; refusing")
@@ -629,6 +644,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    missing = [n for _, _, n in ROUTES if not hasattr(Handler, "h_" + n)]
+    if missing:
+        raise SystemExit(f"missing handlers: {missing}")
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     print(f"optical-control listening on {LISTEN}:{PORT} drives={drv()} "
           f"auth={'on' if TOKEN else 'off'}", flush=True)
