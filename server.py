@@ -18,6 +18,7 @@ nodes listed in DRIVES are ever opened, and only with O_RDWR.
 
 import ctypes
 import errno
+import hmac
 import fcntl
 import json
 import os
@@ -537,6 +538,7 @@ ROUTES = [
     (re.compile(r"^/drive/([A-Za-z0-9]+)/scsi$"), "POST", "scsi"),
 ]
 
+REQ_LIMIT = threading.BoundedSemaphore(8)
 AUDIT = []
 AUDIT_LOCK = threading.Lock()
 
@@ -607,18 +609,36 @@ class Handler(BaseHTTPRequestHandler):
     def _auth_ok(self):
         if not TOKEN:
             return True
-        return self.headers.get("X-Optical-Token", "") == TOKEN
+        return hmac.compare_digest(self.headers.get("X-Optical-Token", ""),
+                                   TOKEN)
+
+    def _json_body(self, cap=8192):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > cap:
+            raise ValueError(f"body too large (limit {cap} bytes)")
+        raw = self.rfile.read(n) if n else b"{}"
+        return json.loads(raw or b"{}")
 
     def _route(self, method):
         if not self._auth_ok():
             return self._send(401, {"error": "bad or missing X-Optical-Token"})
+        if not REQ_LIMIT.acquire(blocking=False):
+            return self._send(429, {"error": "busy; try again"})
+        try:
+            return self._dispatch(method)
+        finally:
+            REQ_LIMIT.release()
+
+    def _dispatch(self, method):
         path = self.path.split("?")[0]
+        path_exists = False
         for rx, want, name in ROUTES:
             m = rx.match(path)
             if not m:
                 continue
+            path_exists = True
             if want != method:
-                return self._send(405, {"error": f"{path} is {want}"})
+                continue          # same path, other verb - keep looking
             try:
                 return getattr(self, "h_" + name)(m)
             except KeyError as e:
@@ -630,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(e)})
             except RuntimeError as e:
                 return self._send(409, {"error": str(e)})
+        if path_exists:
+            return self._send(405, {"error": f"{method} not allowed on {path}"})
         return self._send(404, {"error": "no such endpoint"})
 
     def do_GET(self):
@@ -696,7 +718,7 @@ class Handler(BaseHTTPRequestHandler):
             q = self.path.split("?", 1)[1]
             for part in q.split("&"):
                 if part.startswith("wait="):
-                    wait = float(part[5:])
+                    wait = max(1.0, min(30.0, float(part[5:])))
                 elif part.startswith("speed="):
                     speed = part[6:]
         with lock_for(dev):
@@ -715,12 +737,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_speed(self, m):
         dev = resolve_dev(m.group(1))
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
         try:
-            body = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
-            return self._send(400, {"error": "body must be JSON"})
+            body = self._json_body()
+        except (ValueError, json.JSONDecodeError) as e:
+            return self._send(400, {"error": f"bad body: {e}"})
         if "preset" in body:
             name = str(body["preset"])
             if name not in PRESETS:
@@ -773,12 +793,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_scsi(self, m):
         dev = resolve_dev(m.group(1))
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
         try:
-            body = json.loads(raw or b"{}")
-        except json.JSONDecodeError:
-            return self._send(400, {"error": "body must be JSON"})
+            body = self._json_body()
+        except (ValueError, json.JSONDecodeError) as e:
+            return self._send(400, {"error": f"bad body: {e}"})
         cdb = body.get("cdb")
         if not isinstance(cdb, str):
             return self._send(400, {"error": "give {\"cdb\": \"12 00 00 00 24 00\","
