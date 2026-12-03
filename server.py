@@ -226,8 +226,11 @@ def disc_info(dev):
 
 def set_speed(dev, kbps):
     kbps = max(1, min(0xFFFF, int(kbps)))
+    # Read speed only: write speed 0x0000 = "leave/default". Sending the read
+    # value in both fields is rejected by some drives with ASC 0x24
+    # (invalid field in CDB) on read-only media.
     cdb = bytes([0xBB, 0x00, (kbps >> 8) & 0xFF, kbps & 0xFF,
-                 (kbps >> 8) & 0xFF, kbps & 0xFF, 0, 0, 0, 0, 0, 0])
+                 0x00, 0x00, 0, 0, 0, 0, 0, 0])
     sg_io(dev, cdb, 0, SG_DXFER_NONE)
     return kbps
 
