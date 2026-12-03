@@ -1,0 +1,63 @@
+# optical-control - tray, spindle speed, and USB reset for the optical drives.
+#
+# Copy to compose.yaml (gitignored), then:
+#     docker compose up -d
+#
+# Reachable from other containers on the same Docker network as
+# http://optical-control:9000 - no published ports.
+
+services:
+  optical-control:
+    image: ghcr.io/shadyhippo/optical-control:latest
+    build: .
+    container_name: optical-control
+    restart: unless-stopped
+
+    # Privilege 1: the four optical block devices, read-write.
+    # These are also what the SCSI commands (tray, speed, all reads) go to.
+    devices:
+      - "/dev/sr0:/dev/sr0:rwm"
+      - "/dev/sr1:/dev/sr1:rwm"
+      - "/dev/sr2:/dev/sr2:rwm"
+      - "/dev/sr3:/dev/sr3:rwm"
+
+    # Privilege 2: raw SCSI to those devices. Without it the kernel's SG_IO
+    # whitelist can refuse START STOP UNIT / SET CD SPEED. Scoped by the
+    # device list above - it reaches nothing the container does not have.
+    cap_add:
+      - SYS_RAWIO
+
+    # Privilege 3: USB reset. The devnum changes on every re-enumeration, so
+    # the whole usbfs tree is mounted and the service resolves the node from
+    # /dev/srN at call time. The service refuses any bus/dev that does not
+    # belong to one of the four configured drives - but note the *mount* is
+    # every USB device, including the Unraid boot flash. If you would rather
+    # not, drop this mount and the cgroup rule, and instead bind only the four
+    # /sys/bus/usb/devices/<port>/authorized files rw; the service falls back
+    # to writing 0/1 there (no usbfs needed).
+    volumes:
+      - "/dev/bus/usb:/dev/bus/usb:rw"
+    device_cgroup_rules:
+      - "c 189:* rwm"        # usbfs character devices
+
+    environment:
+      # Shared secret; send it as the X-Optical-Token header.
+      # Leave empty for no auth (internal network only).
+      OPTICAL_TOKEN: "${OPTICAL_TOKEN:-}"
+      DRIVES: "/dev/sr0,/dev/sr1,/dev/sr2,/dev/sr3"
+
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+
+    networks:
+      - control
+
+networks:
+  control:
+    # Attach to the network codecontainer already lives on, so the agent can
+    # reach it by name. `docker network ls` to find it.
+    external: true
+    name: ${CONTROL_NETWORK:-codecontainer_default}
