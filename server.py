@@ -12,8 +12,10 @@ things to optical drives and nothing else:
 Everything else - reading, imaging, ripping - is left to the caller, which only
 needs read permission on the devices.
 
-No shell, no subprocesses, no docker socket, no host paths. Only the device
-nodes listed in DRIVES are ever opened, and only with O_RDWR.
+No shell, no subprocesses, no docker socket, no host paths. Only optical
+block devices (major 11) are ever opened, and only with O_RDWR. The device
+cgroup in compose enforces the same thing at the kernel, so this holds even
+if the code below is wrong.
 """
 
 import ctypes
@@ -67,8 +69,8 @@ BLKGETSIZE64 = 0x80081272            # ioctl, read-only
 TRAY_STATES = {0: "no_info", 1: "no_disc", 2: "tray_open",
                3: "not_ready", 4: "disc_ok"}
 
-_LOCKS = {d: threading.Lock() for d in DRIVES}
-_DEFAULT_LOCK = threading.Lock()
+_LOCKS = {}
+_LOCKS_GUARD = threading.Lock()
 
 
 class ScsiError(Exception):
@@ -507,7 +509,13 @@ def drv():
 
 
 def lock_for(dev):
-    return _LOCKS.get(dev, _DEFAULT_LOCK)
+    """One lock per device, created on demand - drives added later get their
+    own, and a slow command on one drive never blocks another."""
+    with _LOCKS_GUARD:
+        lk = _LOCKS.get(dev)
+        if lk is None:
+            lk = _LOCKS[dev] = threading.Lock()
+        return lk
 
 
 def drive_summary(dev):
