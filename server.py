@@ -224,15 +224,38 @@ def disc_info(dev):
     return out
 
 
+_SPEED_VARIANT = {}      # device -> (name, kbps) that the drive accepted
+
+
 def set_speed(dev, kbps):
+    """SET CD SPEED, tolerating firmware differences.
+
+    Drives disagree about the write-speed field on read-only media: some want
+    it equal to the read speed, some want 0xFFFF, some want 0. Trying a
+    variant that the drive has already accepted first, then all of them.
+    """
     kbps = max(1, min(0xFFFF, int(kbps)))
-    # Read speed only: write speed 0x0000 = "leave/default". Sending the read
-    # value in both fields is rejected by some drives with ASC 0x24
-    # (invalid field in CDB) on read-only media.
-    cdb = bytes([0xBB, 0x00, (kbps >> 8) & 0xFF, kbps & 0xFF,
-                 0x00, 0x00, 0, 0, 0, 0, 0, 0])
-    sg_io(dev, cdb, 0, SG_DXFER_NONE)
-    return kbps
+    variants = [
+        ("same", kbps, kbps),
+        ("maxwrite", kbps, 0xFFFF),
+        ("zerowrite", kbps, 0x0000),
+    ]
+    prev = _SPEED_VARIANT.get(dev, (None,))[0]
+    if prev:
+        variants.sort(key=lambda v: v[0] != prev)
+    errors = []
+    for name, read, write in variants:
+        cdb = bytes([0xBB, 0x00, (read >> 8) & 0xFF, read & 0xFF,
+                     (write >> 8) & 0xFF, write & 0xFF, 0, 0, 0, 0, 0, 0])
+        try:
+            sg_io(dev, cdb, 0, SG_DXFER_NONE)
+        except ScsiError as e:
+            errors.append(f"{name}: {e}")
+            continue
+        _SPEED_VARIANT[dev] = (name, kbps)
+        return {"kbps": kbps, "variant": name, "write_field": write}
+    raise ScsiError("every SET CD SPEED variant rejected -- " +
+                    "; ".join(errors))
 
 
 def device_busy(dev):
@@ -767,9 +790,9 @@ class Handler(BaseHTTPRequestHandler):
                                         "presets": sorted(PRESETS)})
         with lock_for(dev):
             applied = set_speed(dev, kbps)
-        audit("speed", dev, kbps=applied)
-        return self._send(200, {"device": dev, "kbps": applied,
-                                "mbps": round(applied / 1000.0, 2)})
+        audit("speed", dev, **applied)
+        return self._send(200, {"device": dev, **applied,
+                                "mbps": round(applied["kbps"] / 1000.0, 2)})
 
     def h_diag(self, m):
         dev = resolve_dev(m.group(1))
