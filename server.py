@@ -807,7 +807,12 @@ class Handler(BaseHTTPRequestHandler):
     def h_identity(self, m):
         dev = resolve_dev(m.group(1))
         with lock_for(dev):
-            return self._send(200, {"device": dev, "identity": inquiry(dev)})
+            try:
+                info = inquiry(dev)
+            except Exception as e:              # never drop the connection
+                return self._send(502, {"device": dev, "error": str(e),
+                                        "type": type(e).__name__})
+        return self._send(200, {"device": dev, "identity": info})
 
     def h_drive_health(self, m):
         dev = resolve_dev(m.group(1))
