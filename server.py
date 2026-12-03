@@ -227,285 +227,57 @@ def disc_info(dev):
 _SPEED_VARIANT = {}      # device -> (name, kbps) that the drive accepted
 
 
-def set_speed(dev, kbps):
-    """SET CD SPEED, tolerating firmware differences.
+def _speed_cdb(read, write):
+    return bytes([0xBB, 0x00, (read >> 8) & 0xFF, read & 0xFF,
+                  (write >> 8) & 0xFF, write & 0xFF, 0, 0, 0, 0, 0, 0])
 
-    Drives disagree about the write-speed field on read-only media: some want
-    it equal to the read speed, some want 0xFFFF, some want 0. Trying a
-    variant that the drive has already accepted first, then all of them.
+
+def _speed_cases(kbps):
+    """Every write-field convention seen in the wild, plus a pure 'maximum'.
+
+    Drives disagree on read-only media: some want the read value echoed into
+    the write field, some want 0xFFFF, some want 0. Rather than guess, try
+    them and remember which one the device accepted.
     """
-    kbps = max(1, min(0xFFFF, int(kbps)))
-    variants = [
+    return [
         ("same", kbps, kbps),
         ("maxwrite", kbps, 0xFFFF),
         ("zerowrite", kbps, 0x0000),
+        ("readmax", 0xFFFF, 0xFFFF),
     ]
+
+
+def speed_matrix(dev, kbps):
+    kbps = max(1, min(0xFFFF, int(kbps)))
+    out = []
+    for name, read, write in _speed_cases(kbps):
+        try:
+            sg_io(dev, _speed_cdb(read, write), 0, SG_DXFER_NONE)
+            out.append({"variant": name, "read": read, "write": write,
+                        "ok": True})
+        except ScsiError as e:
+            out.append({"variant": name, "read": read, "write": write,
+                        "ok": False, "error": str(e)})
+    return kbps, out
+
+
+def set_speed(dev, kbps):
+    kbps = max(1, min(0xFFFF, int(kbps)))
+    cases = _speed_cases(kbps)
     prev = _SPEED_VARIANT.get(dev, (None,))[0]
     if prev:
-        variants.sort(key=lambda v: v[0] != prev)
+        cases.sort(key=lambda c: c[0] != prev)      # try the known-good first
     errors = []
-    for name, read, write in variants:
-        cdb = bytes([0xBB, 0x00, (read >> 8) & 0xFF, read & 0xFF,
-                     (write >> 8) & 0xFF, write & 0xFF, 0, 0, 0, 0, 0, 0])
+    for name, read, write in cases:
         try:
-            sg_io(dev, cdb, 0, SG_DXFER_NONE)
+            sg_io(dev, _speed_cdb(read, write), 0, SG_DXFER_NONE)
         except ScsiError as e:
             errors.append(f"{name}: {e}")
             continue
         _SPEED_VARIANT[dev] = (name, kbps)
-        return {"kbps": kbps, "variant": name, "write_field": write}
+        return {"kbps": kbps, "variant": name, "read": read, "write": write}
     raise ScsiError("every SET CD SPEED variant rejected -- " +
-                    "; ".join(errors))
-
-
-def device_busy(dev):
-    """True if another process holds the device open (e.g. a rip in progress).
-
-    Opening with O_EXCL fails with EBUSY when someone else has the device,
-    which is exactly when the tray must not move.
-    """
-    try:
-        fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK | os.O_EXCL)
-    except OSError as e:
-        return e.errno == errno.EBUSY
-    else:
-        os.close(fd)
-        return False
-
-
-# --- read-only inspection ---------------------------------------------------
-
-POWER_ON_HOURS = {0x0001: "power_on_hours", 0x0002: "power_cycles",
-                  0x0003: "load_count", 0x0004: "load_faults",
-                  0x0005: "start_stop", 0x0006: "start_faults"}
-
-LOG_PAGES = {0x01: "write_error_counter", 0x02: "write_error_counter2",
-             0x03: "read_error_counter", 0x05: "verify_error_counter",
-             0x0D: "temperature"}
-
-
-def inquiry(dev):
-    out = {}
-    _, _, d = sg_io(dev, bytes([0x12, 0, 0, 0, 36, 0]), 36, SG_DXFER_FROM_DEV)
-    if len(d) >= 36:
-        out["vendor"] = d[8:16].decode("ascii", "replace").strip()
-        out["model"] = d[16:32].decode("ascii", "replace").strip()
-        out["firmware"] = d[32:36].decode("ascii", "replace").strip()
-    for page, key in ((0x80, "serial"), (0xB1, "manufacturer_name")):
-        try:
-            _, _, v = sg_io(dev, bytes([0x12, 0x01, page, 0, 0, 0, 0, 0,
-                                        0x00, 0x40, 0]), 64, SG_DXFER_FROM_DEV)
-            if len(v) >= 4:
-                ln = v[3]
-                out[key] = v[4:4 + ln].decode("ascii", "replace").strip()
-        except ScsiError:
-            pass
-    return out
-
-
-def log_sense(dev, page):
-    _, _, d = sg_io(dev, bytes([0x4D, 0x00, 0x40, page, 0, 0, 0, 0x01, 0x00,
-                                0x00]), 256, SG_DXFER_FROM_DEV)
-    params = []
-    i = 4
-    while i + 3 <= len(d):
-        code = (d[i] << 8) | d[i + 1]
-        ln = d[i + 3]
-        val = d[i + 4:i + 4 + ln]
-        params.append({"code": code, "name": POWER_ON_HOURS.get(code),
-                       "value": int.from_bytes(val, "big") if val else None,
-                       "hex": val.hex()})
-        i += 4 + ln
-    return params
-
-
-def drive_health(dev):
-    out = {}
-    for page, name in LOG_PAGES.items():
-        try:
-            out[name] = log_sense(dev, page)
-        except ScsiError as e:
-            out[name] = {"error": str(e)}
-    return out
-
-
-def current_speed(dev):
-    try:
-        _, _, d = sg_io(dev, bytes([0xBD, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 8,
-                        SG_DXFER_FROM_DEV)
-        if len(d) >= 2:
-            read = (d[0] << 8) | d[1]
-            if 0 < read < 0xFFFF:
-                return {"kbps": read, "mbps": round(read / 1000.0, 2),
-                        "source": "GET CD SPEED"}
-    except ScsiError:
-        pass
-    return {"kbps": None, "source": "unsupported"}
-
-
-def profiles(dev):
-    _, _, d = sg_io(dev, bytes([0x46, 0x00, 0, 0, 0, 0, 0, 0, 0x02, 0x00,
-                                0x00]), 512, SG_DXFER_FROM_DEV)
-    feats = []
-    i = 4
-    while i + 4 <= len(d):
-        code = (d[i] << 8) | d[i + 1]
-        feats.append(code)
-        extra = d[i + 3]
-        i += 4 + extra
-    out = {"features": [f"0x{c:04x}" for c in feats]}
-    try:
-        _, _, p = sg_io(dev, bytes([0x46, 0x02, 0, 0, 0, 0, 0, 0, 0x02, 0x00,
-                                    0x00]), 512, SG_DXFER_FROM_DEV)
-        prof = []
-        j = 8
-        while j + 4 <= len(p):
-            pc = (p[j] << 8) | p[j + 1]
-            if pc == 0:
-                break
-            prof.append(f"0x{pc:04x}")
-            j += 4
-        out["profiles"] = prof
-    except ScsiError as e:
-        out["profiles_error"] = str(e)
-    return out
-
-
-COPYRIGHT_TYPES = {0: "none", 1: "CSS", 2: "CPPM", 3: "CPRM"}
-
-
-def copyright_info(dev):
-    d = disc_structure(dev, 0x01, 8)
-    out = {"hex": d.hex()}
-    if len(d) >= 6:
-        cps = d[4] if d[4] < 4 else None
-        out["protection"] = COPYRIGHT_TYPES.get(cps, f"unknown({d[4]})")
-        out["region_mask"] = d[5]
-        out["regions"] = [n + 1 for n in range(8) if d[5] & (1 << n)]
-    return out
-
-
-# --- USB device reset -------------------------------------------------------
-
-USBDEVFS_RESET = 0x5514          # _IO('U', 20)
-
-# Read-only CDBs the generic /scsi endpoint will pass through. Anything that
-# can move a tray, change a mode or write to media is deliberately absent.
-SCSI_READONLY = {0x00, 0x12, 0x23, 0x25, 0x28, 0x43, 0x46, 0x4A, 0x4D,
-                 0x51, 0x5A, 0xA4, 0xA8, 0xAC, 0xAD, 0xBD}
-
-
-def usb_node(dev):
-    """Resolve /dev/srN to its usb device node and sysfs name.
-
-    Done at call time, because the devnum changes on every re-enumeration.
-    """
-    name = os.path.basename(dev)
-    real = os.path.realpath(f"/sys/block/{name}/device")
-    m = re.search(r"/(\d+-[\d.]+)/", real)
-    if not m:
-        raise RuntimeError(f"{dev} does not look like a usb device ({real})")
-    usbdev = m.group(1)
-    base = f"/sys/bus/usb/devices/{usbdev}"
-    bus = int(open(f"{base}/busnum").read().strip())
-    num = int(open(f"{base}/devnum").read().strip())
-    return usbdev, f"/dev/bus/usb/{bus:03d}/{num:03d}", bus, num
-
-
-def usb_reset(dev):
-    """Reset the USB device behind /dev/srN.
-
-    Two routes, because they need different mounts:
-      1. USBDEVFS_RESET on /dev/bus/usb/BBB/DDD   (needs /dev/bus/usb)
-      2. write 0 then 1 to .../authorized         (needs that sysfs dir rw)
-    The devnum changes on every enumeration, so the node is resolved now.
-    """
-    usbdev, node, bus, num = usb_node(dev)
-    allowed = set()
-    for d in discover():
-        try:
-            allowed.add(usb_node(d)[0])
-        except Exception:
-            pass
-    if usbdev not in allowed:
-        raise RuntimeError(f"{usbdev} does not belong to an optical drive;"
-                           " refusing to reset it")
-    info = {"usb_device": usbdev, "node": node, "bus": bus, "devnum": num}
-    err = None
-    try:
-        fd = os.open(node, os.O_RDWR)
-    except OSError as e:
-        err = f"open {node}: {e.strerror}"
-    else:
-        try:
-            fcntl.ioctl(fd, USBDEVFS_RESET, 0)
-            info["method"] = "usbfs-reset"
-            info["note"] = ("device re-enumerates; devnum and possibly the "
-                            "/dev/srN number will change")
-            return info
-        except OSError as e:
-            err = f"USBDEVFS_RESET {node}: {e.strerror}"
-        finally:
-            os.close(fd)
-
-    auth = f"/sys/bus/usb/devices/{usbdev}/authorized"
-    try:
-        with open(auth, "w") as f:
-            f.write("0")
-        time.sleep(2)
-        with open(auth, "w") as f:
-            f.write("1")
-        info["method"] = "authorized-toggle"
-        return info
-    except OSError as e:
-        raise RuntimeError(f"{err}; sysfs toggle {auth} also failed: {e}")
-
-
-def wait_media(dev, timeout=20.0):
-    end = time.time() + timeout
-    while time.time() < end:
-        st = tray_state(dev)
-        if st.get("present"):
-            return st
-        time.sleep(0.5)
-    return tray_state(dev)
-
-
-def recover(dev, wait=4.0):
-    """Cheap fix first: cycle the tray. If the drive still sees nothing,
-    reset its USB device (a software unplug/replug)."""
-    out = {"device": dev, "steps": []}
-    out["steps"].append({"step": "tray_cycle",
-                         "tray": tray_action(dev, "cycle", wait)})
-    if out["steps"][-1]["tray"].get("present"):
-        out["result"] = "media present after tray cycle"
-        return out
-    try:
-        out["steps"].append({"step": "usb_reset", "usb": usb_reset(dev)})
-    except RuntimeError as e:
-        out["steps"].append({"step": "usb_reset", "error": str(e)})
-        out["result"] = "tray cycle failed; usb reset unavailable"
-        return out
-    time.sleep(3)
-    out["final_tray"] = wait_media(dev, 20)
-    out["result"] = ("media present after usb reset"
-                     if out["final_tray"].get("present")
-                     else "still not present after usb reset")
-    return out
-
-
-def scsi_read(dev, cdb_hex, length):
-    cdb = bytes.fromhex(cdb_hex.replace(" ", ""))
-    if not cdb:
-        raise ValueError("empty cdb")
-    if cdb[0] not in SCSI_READONLY:
-        raise ValueError(f"opcode 0x{cdb[0]:02x} is not allowed here "
-                         f"(read-only endpoint)")
-    if not (0 < length <= 65536):
-        raise ValueError("length must be 1..65536")
-    _, sense, data = sg_io(dev, cdb, length, SG_DXFER_FROM_DEV)
-    return {"cdb": cdb.hex(), "sense": sense.hex(), "len": len(data),
-            "hex": data.hex()}
+                    " | ".join(errors))
 
 
 def tray_action(dev, action, wait=4.0):
@@ -566,6 +338,7 @@ ROUTES = [
     (re.compile(r"^/drive/([A-Za-z0-9]+)/speed$"), "GET", "speed_get"),
     (re.compile(r"^/drive/([A-Za-z0-9]+)/(open|close|cycle)$"), "POST", "tray"),
     (re.compile(r"^/drive/([A-Za-z0-9]+)/speed$"), "POST", "speed"),
+    (re.compile(r"^/drive/([A-Za-z0-9]+)/speed/probe$"), "POST", "speed_probe"),
     (re.compile(r"^/drive/([A-Za-z0-9]+)/diag$"), "POST", "diag"),
     (re.compile(r"^/drive/([A-Za-z0-9]+)/usb/reset$"), "POST", "usb_reset"),
     (re.compile(r"^/drive/([A-Za-z0-9]+)/recover$"), "POST", "recover"),
@@ -793,6 +566,20 @@ class Handler(BaseHTTPRequestHandler):
         audit("speed", dev, **applied)
         return self._send(200, {"device": dev, **applied,
                                 "mbps": round(applied["kbps"] / 1000.0, 2)})
+
+    def h_speed_probe(self, m):
+        dev = resolve_dev(m.group(1))
+        try:
+            body = self._json_body()
+        except (ValueError, json.JSONDecodeError):
+            body = {}
+        kbps = int(body.get("kbps", PRESETS["dvd4x"]))
+        with lock_for(dev):
+            kbps, results = speed_matrix(dev, kbps)
+        audit("speed_probe", dev, kbps=kbps,
+              ok=[r["variant"] for r in results if r["ok"]])
+        return self._send(200, {"device": dev, "kbps": kbps,
+                                "variants": results})
 
     def h_diag(self, m):
         dev = resolve_dev(m.group(1))
