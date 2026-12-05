@@ -593,7 +593,22 @@ def device_busy(dev):
         return False
 
 
+def allow_removal(dev):
+    """PREVENT ALLOW MEDIUM REMOVAL, Prevent=0.
+
+    A previous holder (or the driver) can leave the tray locked, in which case
+    START STOP UNIT fails with ASC 0x53 'medium removal prevented'. Clearing it
+    first is harmless when nothing was locked.
+    """
+    try:
+        sg_io(dev, bytes([0x1E, 0, 0, 0, 0x00, 0]), 0, SG_DXFER_NONE)
+    except ScsiError:
+        pass
+
+
 def tray_action(dev, action, wait=4.0):
+    if action in ("open", "cycle"):
+        allow_removal(dev)
     if device_busy(dev):
         raise RuntimeError(f"{dev} is in use by another process; refusing")
     if action == "open":
